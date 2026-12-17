@@ -63,6 +63,17 @@ pub enum Command {
         #[arg(long)]
         list: bool,
     },
+    /// Configure automatic wake-ups for idle Claude Code and Codex sessions.
+    Wake {
+        #[command(subcommand)]
+        action: crate::wake::Action,
+    },
+    /// Separate asynchronous Stop handler. Claude's wake signal is exit 2.
+    #[command(hide = true)]
+    WakeWatch {
+        #[arg(long, value_parser = harness::parse)]
+        client: &'static Harness,
+    },
     /// Post a message to the project chat as @user.
     Post {
         message: String,

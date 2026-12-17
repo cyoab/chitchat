@@ -62,6 +62,7 @@ impl HookEvent {
 #[derive(Debug, Default, Deserialize)]
 pub struct HookPayload {
     pub session_id: Option<String>,
+    pub prompt: Option<String>,
     /// Copilot CLI's camelCase spelling.
     #[serde(rename = "sessionId")]
     pub session_id_camel: Option<String>,
@@ -100,7 +101,7 @@ impl HookPayload {
             .or(self.conversation_id.as_deref())
     }
 
-    fn cwd(&self) -> Option<&str> {
+    pub(crate) fn cwd(&self) -> Option<&str> {
         self.cwd
             .as_deref()
             .or(self.workspace_roots.first().map(String::as_str))
@@ -153,7 +154,7 @@ pub fn run(event: HookEvent, client: &'static Harness) {
     }
 }
 
-fn handle(event: HookEvent, client: &'static Harness) -> Result<Response> {
+pub(crate) fn read_payload() -> Result<HookPayload> {
     let mut input = String::new();
     std::io::stdin()
         .read_to_string(&mut input)
@@ -163,7 +164,12 @@ fn handle(event: HookEvent, client: &'static Harness) -> Result<Response> {
     } else {
         serde_json::from_str(&input).context("parsing hook payload")?
     };
-    tracing::debug!(?event, ?client, ?payload, "hook received");
+    Ok(payload)
+}
+
+fn handle(event: HookEvent, client: &'static Harness) -> Result<Response> {
+    let payload = read_payload()?;
+    tracing::debug!(?event, ?client, "hook received");
     respond(event, client, &payload)
 }
 
@@ -175,7 +181,10 @@ pub fn respond(
 ) -> Result<Response> {
     // Some harnesses (Codex) keep continuing as long as a stop hook blocks: never
     // block twice.
-    if event == HookEvent::Stop && payload.continued() {
+    if event == HookEvent::Stop
+        && payload.continued()
+        && (payload.session().is_none() || !crate::wake::supported(client))
+    {
         return Ok(Response::Nothing);
     }
     // Cursor also runs Claude Code's hooks from .claude/. Those calls would register
@@ -210,15 +219,30 @@ pub fn respond(
         },
     )?;
 
+    let track = crate::wake::supported(client) && payload.agent_id.is_none();
+    if track && event != HookEvent::Stop {
+        // A broken watcher must never prevent normal delivery.
+        let human = event == HookEvent::UserPromptSubmit
+            && payload
+                .prompt
+                .as_deref()
+                .is_some_and(crate::wake::human_prompt);
+        crate::wake::activity(&conn, &me, false, human);
+    }
     let text = match event {
         HookEvent::SessionStart => Some(session_start(&mut conn, &project, project_id, &me)?),
         HookEvent::UserPromptSubmit => prompt_digest(&mut conn, project_id, &me)?,
         HookEvent::PostToolUse => mid_turn(&mut conn, &project, project_id, &me, payload)?,
         HookEvent::Stop => {
-            return Ok(match stop_reason(&mut conn, project_id, &me)? {
-                Some(reason) => Response::Block(reason),
-                None => Response::Nothing,
-            });
+            let reason = if payload.continued() {
+                None
+            } else {
+                stop_reason(&mut conn, project_id, &me)?
+            };
+            if track {
+                crate::wake::activity(&conn, &me, reason.is_none(), false);
+            }
+            return Ok(reason.map_or(Response::Nothing, Response::Block));
         }
     };
     Ok(text.map_or(Response::Nothing, Response::Context))

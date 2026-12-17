@@ -80,10 +80,11 @@ pub fn init(path: Option<&Path>, opts: &InitOptions) -> Result<()> {
     let targets = targets(&dir, &found);
     let clients = pick_clients(&opts.clients);
     let bin = clients::binary_path()?;
+    let wake = crate::wake::enabled(&conn, project_id)?;
     for &h in &clients {
         println!("{}:", h.name);
         for target in &targets {
-            match clients::configure(target, h, &bin, opts.stop_hook) {
+            match clients::configure(target, h, &bin, opts.stop_hook, wake) {
                 Ok(done) if done.is_empty() => println!("  {}: already set up", target.display()),
                 Ok(done) => done.iter().for_each(|d| println!("  {d}")),
                 Err(e) => println!("  {}: {e:#}", target.display()),
@@ -195,6 +196,16 @@ fn targets(dir: &Path, found: &Found) -> Vec<PathBuf> {
     out
 }
 
+pub(crate) fn wake_targets(root: &Path) -> Vec<PathBuf> {
+    if project::find_marker(root).is_none()
+        && let Some((top, main)) = project::linked_worktree(root)
+        && let Ok(sub) = root.strip_prefix(top)
+    {
+        return targets(&main.join(sub), &Found::Existing);
+    }
+    targets(root, &Found::Existing)
+}
+
 fn pick_clients(requested: &[&'static Harness]) -> Vec<&'static Harness> {
     if !requested.is_empty() {
         return requested.to_vec();
@@ -263,6 +274,31 @@ pub fn deinit(path: Option<&Path>, requested: &[&'static Harness]) -> Result<()>
     } else {
         requested.to_vec()
     };
+    // Removing config alone leaves already-running background hooks alive.
+    if clients.iter().any(|h| crate::wake::supported(h)) {
+        let conn = crate::db::open_default()?;
+        if requested.is_empty() && matches!(found, Found::Existing) {
+            conn.execute(
+                "DELETE FROM wake_settings WHERE project_id=(SELECT id FROM projects WHERE key=?1)",
+                [&project.key],
+            )?;
+        } else {
+            for h in &clients {
+                conn.execute(
+                    "DELETE FROM wake_sessions WHERE agent_id IN (
+                        SELECT a.id FROM agents a JOIN projects p ON a.project_id=p.id
+                        WHERE p.key=?1 AND a.vendor=?2 AND (?3 OR a.cwd=?4)
+                    )",
+                    params![
+                        project.key,
+                        h.id,
+                        matches!(found, Found::Existing),
+                        project.root.to_string_lossy()
+                    ],
+                )?;
+            }
+        }
+    }
     for target in targets(&project.root, &found) {
         for h in &clients {
             match clients::unconfigure(&target, h) {

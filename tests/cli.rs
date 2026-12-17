@@ -427,7 +427,10 @@ fn doctor_reports_schema_and_project() {
     let env = Env::new();
     let text = env.cli(&["doctor"]);
     assert!(text.contains("journal: wal"), "{text}");
-    assert!(text.contains("schema    v2"), "{text}");
+    assert!(
+        text.contains(&format!("schema    v{}", chitchat::db::SCHEMA_VERSION)),
+        "{text}"
+    );
     assert!(text.contains("demo [example.com/team/demo]"), "{text}");
 }
 
@@ -859,4 +862,217 @@ fn init_sets_up_other_harnesses_and_deinit_removes_everything() {
         assert!(!repo.join(gone).exists(), "{gone} still there");
     }
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+}
+
+#[cfg(unix)]
+fn wake_env() -> Env {
+    let env = Env::new();
+    for (client, path) in [
+        (&chitchat::harness::CLAUDE, ".claude/settings.local.json"),
+        (&chitchat::harness::CODEX, ".codex/hooks.json"),
+    ] {
+        let file = env.repo.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let hooks = chitchat::clients::with_hooks(
+            json!({"keep":true}),
+            client,
+            Path::new(env!("CARGO_BIN_EXE_chitchat")),
+            true,
+        );
+        std::fs::write(file, hooks.to_string()).unwrap();
+    }
+    assert!(env.cli(&["wake", "status"]).contains("Wake off"));
+    assert!(env.cli(&["wake", "on", "--limit", "1"]).contains("Wake on"));
+    env
+}
+
+#[cfg(unix)]
+fn watch_idle(env: &Env, client: &str, pid: u32, session: &str) -> Child {
+    let payload = json!({"session_id":session,"cwd":env.repo});
+    assert!(env.hook(pid, "stop", client, payload.clone()).is_none());
+    let mut child = env
+        .cmd(Some(pid))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", env.home.path().display()),
+        )
+        .args(["wake-watch", "--client", client])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
+    for _ in 0..60 {
+        if env.cli(&["wake", "status"]).contains("watching") {
+            return child;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    panic!("watcher not registered: {:?}", child.wait_with_output());
+}
+
+#[cfg(unix)]
+fn finish_watch(mut child: Child) -> Output {
+    for _ in 0..100 {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    panic!("watcher did not finish: {:?}", child.wait_with_output());
+}
+
+#[cfg(unix)]
+#[test]
+fn wake_claude_on_mention_without_delivering_or_echoing_the_body() {
+    let env = wake_env();
+    let client = FakeClient::start();
+    let pid = client.pid();
+    let mut watcher = watch_idle(&env, "claude", pid, "c-1");
+    env.cli(&["post", "general chat"]);
+    env.cli(&["post", "--request", "anyone?"]);
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(watcher.try_wait().unwrap().is_none());
+    env.cli(&["post", "@claude-1 private test marker"]);
+    let out = finish_watch(watcher);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let notice = String::from_utf8(out.stderr).unwrap();
+    assert!(notice.contains("chitchat inbox") && !notice.contains("private test marker"));
+    assert!(env.cli(&["wake", "status"]).contains("paused"));
+    let next = env.hook(
+        pid,
+        "user-prompt-submit",
+        "claude",
+        json!({"session_id":"c-1","prompt":"human"}),
+    );
+    assert!(context(&next).contains("private test marker"));
+    assert!(env.cli(&["wake", "status"]).contains("active · 0/1"));
+}
+
+#[cfg(unix)]
+#[test]
+fn wake_codex_queues_a_single_fixed_notice_to_the_exact_thread() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = wake_env();
+    let client = FakeClient::start();
+    let session = "02222222-1111-4444-8888-666666666666";
+    let fake = env.home.path().join("codex");
+    std::fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> queued\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let watcher = watch_idle(&env, "codex", client.pid(), session);
+    env.cli(&["post", "--to", "@codex-1", "private test marker"]);
+    env.cli(&["post", "--to", "@codex-1", "second marker"]);
+    let out = finish_watch(watcher);
+    assert!(
+        out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
+        "{out:?}"
+    );
+    let args = std::fs::read_to_string(env.repo.join("queued")).unwrap();
+    assert_eq!(args.lines().count(), 5);
+    assert!(args.starts_with(&format!(
+        "queue\n--thread\n{session}\n--message\n[chitchat]"
+    )));
+    assert!(!args.contains("marker"));
+    env.hook(
+        client.pid(),
+        "user-prompt-submit",
+        "codex",
+        json!({"session_id":session,"prompt":args.lines().last()}),
+    );
+    assert!(env.cli(&["wake", "status"]).contains("1/1"));
+}
+
+#[cfg(unix)]
+#[test]
+fn wake_off_cancels_waiters_and_restores_managed_hooks() {
+    let env = wake_env();
+    env.cli(&["wake", "on"]);
+    let client = FakeClient::start();
+    let watcher = watch_idle(&env, "claude", client.pid(), "c-1");
+    let settings =
+        || std::fs::read_to_string(env.repo.join(".claude/settings.local.json")).unwrap();
+    assert_eq!(settings().matches("asyncRewake").count(), 1);
+    assert_eq!(settings().matches("wake-watch").count(), 1);
+    assert!(
+        std::fs::read_to_string(env.repo.join(".codex/hooks.json"))
+            .unwrap()
+            .contains("\"async\": true")
+    );
+    env.cli(&["wake", "off"]);
+    env.cli(&["post", "@claude-1 ignored"]);
+    let out = finish_watch(watcher);
+    assert!(out.status.success() && out.stderr.is_empty());
+    assert!(!settings().contains("wake-watch"));
+    assert!(settings().contains("keep") && settings().contains("hook stop"));
+}
+
+#[cfg(unix)]
+#[test]
+fn new_turn_invalidates_idle_watcher_and_delivers_normally() {
+    let env = wake_env();
+    let client = FakeClient::start();
+    let watcher = watch_idle(&env, "claude", client.pid(), "c-1");
+    env.hook(
+        client.pid(),
+        "user-prompt-submit",
+        "claude",
+        json!({"session_id":"c-1","prompt":"continue"}),
+    );
+    let sender = FakeClient::start();
+    let mut mcp = Mcp::start(&env, "codex", sender.pid(), Some("x-1"));
+    mcp.call(
+        "post",
+        json!({"body":"@claude-1 review this","intent":"request"}),
+    );
+    let out = finish_watch(watcher);
+    assert!(out.status.success() && out.stderr.is_empty());
+    let edit = env.hook(
+        client.pid(),
+        "post-tool-use",
+        "claude",
+        json!({"session_id":"c-1","tool_name":"Read"}),
+    );
+    assert!(context(&edit).contains("review this"));
+    let block = env.hook(client.pid(), "stop", "claude", json!({"session_id":"c-1"}));
+    assert_eq!(block.unwrap()["decision"], "block");
+    assert!(env.cli(&["wake", "status"]).contains("active · 0/1"));
+    assert!(
+        env.hook(
+            client.pid(),
+            "stop",
+            "claude",
+            json!({"session_id":"c-1","stop_hook_active":true})
+        )
+        .is_none()
+    );
+    assert!(env.cli(&["wake", "status"]).contains("idle, no watcher"));
+}
+
+#[test]
+fn wake_config_survives_init_but_deinit_disables_it() {
+    let env = Env::new();
+    let run = |args: &[&str]| {
+        let mut cmd = env.plain_cmd(&env.repo, None);
+        cmd.args(args);
+        run_ok(cmd)
+    };
+    let init = ["init", "--client", "codex", "--no-import"];
+    run(&init);
+    run(&["wake", "on"]);
+    run(&init);
+    let hooks = env.repo.join(".codex/hooks.json");
+    assert_eq!(
+        std::fs::read_to_string(&hooks)
+            .unwrap()
+            .matches("wake-watch")
+            .count(),
+        1
+    );
+    run(&["deinit"]);
+    assert!(!hooks.exists());
+    assert!(run(&["wake", "status"]).contains("Wake off"));
 }

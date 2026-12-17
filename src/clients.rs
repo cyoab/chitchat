@@ -104,12 +104,21 @@ fn mcp_args(h: &Harness) -> [String; 3] {
 }
 
 /// Sets `h` up to use chitchat in `target`. Returns a line per change made.
-pub fn configure(target: &Path, h: &Harness, bin: &Path, stop_hook: bool) -> Result<Vec<String>> {
+pub fn configure(
+    target: &Path,
+    h: &Harness,
+    bin: &Path,
+    stop_hook: bool,
+    wake: bool,
+) -> Result<Vec<String>> {
     let mut done = Vec::new();
     if let Some(hooks) = &h.hooks {
         let path = target.join(hooks.file);
         let before = read_json(&path)?;
-        let after = with_hooks(before.clone(), h, bin, stop_hook);
+        let mut after = with_hooks(before.clone(), h, bin, stop_hook);
+        if wake && crate::wake::supported(h) {
+            set_watcher(&mut after, h, bin, true);
+        }
         if write_json(&path, &before, &after)? {
             done.push(format!("hooks → {}", path.display()));
         }
@@ -519,10 +528,64 @@ fn is_ours(handler: &Value, h: &Harness) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|c| {
                 c.contains("chitchat")
-                    && c.contains(" hook ")
+                    && (c.contains(" hook ") || c.contains(" wake-watch "))
                     && c.ends_with(&format!("--client {}", h.id))
             })
     })
+}
+
+/// Only attach to an existing managed Stop group. In particular, respect
+/// --no-stop-hook and never enable a client that wasn't configured here.
+fn set_watcher(settings: &mut Value, h: &Harness, bin: &Path, enabled: bool) -> bool {
+    let Some(groups) = settings
+        .pointer_mut("/hooks/Stop")
+        .and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+    let mut found = false;
+    for group in groups {
+        let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        handlers.retain(|v| {
+            !(is_ours(v, h)
+                && v["command"]
+                    .as_str()
+                    .is_some_and(|c| c.contains(" wake-watch ")))
+        });
+        if !found && handlers.iter().any(|v| is_ours(v, h)) {
+            found = true;
+            if enabled {
+                let mut watcher = json!({
+                    "type": "command",
+                    "command": format!("{} wake-watch --client {}", shell_quote(&bin.to_string_lossy()), h.id),
+                    "timeout": crate::wake::WATCH_SECONDS + 30,
+                });
+                watcher[if h.id == "claude" {
+                    "asyncRewake"
+                } else {
+                    "async"
+                }] = json!(true);
+                handlers.push(watcher);
+            }
+        }
+    }
+    found
+}
+
+pub(crate) fn configure_watcher(
+    target: &Path,
+    h: &Harness,
+    bin: &Path,
+    enabled: bool,
+) -> Result<bool> {
+    let path = target.join(h.hooks.as_ref().expect("wake client has hooks").file);
+    let before = read_json(&path)?;
+    let mut after = before.clone();
+    let found = set_watcher(&mut after, h, bin, enabled);
+    write_json(&path, &before, &after)?;
+    Ok(found)
 }
 
 /// Handlers listed under one event: nested in groups (`Grouped`) or directly.
@@ -878,10 +941,9 @@ mod tests {
         use crate::harness::{AMP, COPILOT, OPENCODE, ZED};
         let bin = Path::new("/bin/chitchat");
         let plain = json_entry(&ZED, bin, Entry::Plain);
-        assert_eq!(
-            plain,
-            json!({"command": "/bin/chitchat", "args": ["mcp", "--client", "zed"]})
-        );
+        assert_eq!(plain["command"], "/bin/chitchat");
+        assert_eq!(plain["args"], json!(["mcp", "--client", "zed"]));
+        assert!(plain.get("type").is_none());
         assert_eq!(
             json_entry(&COPILOT, bin, Entry::Copilot)["tools"],
             json!(["*"])

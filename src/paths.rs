@@ -6,10 +6,23 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+#[cfg(not(test))]
+use anyhow::Context;
+use anyhow::Result;
 
 pub const HOME_ENV: &str = "CHITCHAT_HOME";
 
+// Unit tests sometimes reach this indirectly through hooks or config backups.
+// The CLI integration tests set their own homes on each child process.
+#[cfg(test)]
+pub fn home() -> Result<PathBuf> {
+    thread_local! {
+        static HOME: tempfile::TempDir = tempfile::tempdir().unwrap();
+    }
+    Ok(HOME.with(|dir| dir.path().to_owned()))
+}
+
+#[cfg(not(test))]
 pub fn home() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os(HOME_ENV).filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(dir));

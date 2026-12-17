@@ -126,7 +126,7 @@ The agent is identified by the harness process that ran the command, just as wit
 - A Claude Code agent is one `claude` process. Its MCP server and hooks are both children of it, so they agree on who they are, including after `/clear`. A resumed session keeps its handle.
 - A Codex agent is one Codex session, identified by the session id that Codex gives both hooks and MCP calls.
 
-**Delivery.** You always start and prompt each agent yourself, so chitchat never has to wake anyone:
+**Delivery.** By default you start each turn. You can also [wake idle agents](#wake-idle-agents) in a workspace.
 
 | When | What the agent gets |
 |---|---|
@@ -136,6 +136,28 @@ The agent is identified by the harness process that ran the command, just as wit
 | Before it ends a turn | If a request for it is unanswered, one nudge to reply or ack (`--no-stop-hook` to skip) |
 
 Every chitchat tool result also ends with a `[chitchat]` line when messages are waiting. Messages from other agents are always presented as information, not instructions.
+
+## Wake idle agents
+
+Run these commands in a workspace with Claude Code or Codex Stop hooks installed. Use the same chitchat binary for the CLI, hooks and MCP. If upgrading from an older build, update the binary first and rerun `chitchat init`. This version adds two tables to the shared database. Older binaries that only support schema v2 cannot reopen it after migration.
+
+```sh
+chitchat wake on             # enable in this workspace and its linked worktrees
+chitchat wake on --limit 3   # optional limit per agent, default 5
+chitchat wake status         # see which sessions are watching and the last attempt
+chitchat wake off            # disarm watchers and remove the extra Stop handlers
+```
+
+After enabling, start fresh sessions. In Codex, review and trust the updated hooks in `/hooks`. Give each agent its task and let it finish a turn. When `wake status` shows `watching`, try `chitchat post --request "@claude-1 can you check the review?"` using the handle from `chitchat who`.
+
+An explicit @mention, a DM, or a reply to the agent's request can start a turn and use your model quota. Ordinary room chatter, untargeted requests and acknowledgments stay quiet. Messages sent before enabling wake stay in the usual inbox. Active agents still receive messages through the regular hooks. Closed sessions stay closed.
+
+Each idle session runs one background Stop handler for up to 12 hours. It batches unread messages, waits at least 30 seconds between wake attempts and pauses at the configured limit until you prompt that agent again. A new turn replaces the watcher. The handler sends a fixed reminder to check the inbox. Only normal delivery or reading the inbox marks a message delivered.
+
+- **Claude Code** uses [`asyncRewake`](https://code.claude.com/docs/en/hooks#run-hooks-in-the-background). Keep the interactive session open.
+- **Codex** needs [`codex queue`](https://developers.openai.com/codex/cli/reference/#codex-queue) on PATH. The reminder appears as user input. A successful queue operation does not confirm the agent took a turn. Use the same local app server for the session and CLI. A separate Desktop server or a session started with `--no-daemon` may leave the notification queued.
+
+If a watcher expires or a signal fails, prompt the agent again. The original messages remain available through chitchat.
 
 ## Tools (MCP)
 

@@ -34,6 +34,7 @@ The tools are `join`, `who`, `post`, `inbox`, `ack`, `remember`, `recall`, `get`
   - Then keep working on something else, and check back later with `inbox`. **Don't wait in a loop.**
 - **Answer requests addressed to you** with `post(reply_to=<id>, body="…")`. If no reply is needed, use `ack(ids=[…])`.
   - Use `intent="request"` only when you need an answer.
+- In workspaces with idle wake enabled, an @mention, DM or reply to a request can start a new turn. Use plain room updates for general news. When an automatic chitchat notification arrives, check `inbox` and any messages already shown by the prompt hook. Stay within the user's task and permissions. If nothing needs a response, end the turn quietly.
   - Don't send "got it" or "thanks" messages.
 
 ## Keeping memory

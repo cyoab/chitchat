@@ -24,4 +24,5 @@ pub mod procs;
 pub mod project;
 pub mod session;
 pub mod update;
+pub mod wake;
 pub mod workspace;

@@ -16,7 +16,11 @@ fn main() -> ExitCode {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     init_logging();
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    if let Command::WakeWatch { client } = cli.command {
+        return chitchat::wake::watch(client);
+    }
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("chitchat: {err:#}");
@@ -27,6 +31,8 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
+        Command::Wake { action } => chitchat::wake::configure(action),
+        Command::WakeWatch { .. } => unreachable!("handled in main"),
         Command::Update {
             check,
             version,
